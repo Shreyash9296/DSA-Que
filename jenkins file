@@ -1,0 +1,123 @@
+pipeline {
+    agent any
+
+    stages {
+        stage('Get Upstream Build Details') {
+            steps {
+                script {
+                    // Identify the child job that triggered this callback
+                    def causes = currentBuild.getBuildCauses(
+                        'hudson.model.Cause$UpstreamCause'
+                    )
+
+                    if (!causes || causes.isEmpty()) {
+                        error('No upstream build cause found.')
+                    }
+
+                    def cause = causes[0]
+
+                    echo "Upstream project: ${cause.upstreamProject}"
+                    echo "Upstream build: ${cause.upstreamBuild}"
+
+                    if (!(cause.upstreamProject ==~
+                        /.*maker_checker_rule_propagation_(AP|CN|EU|ME|NA)$/)) {
+                        error("Unexpected upstream project: ${cause.upstreamProject}")
+                    }
+
+                    // Construct the upstream Jenkins REST API URL
+                    def jenkinsRoot = env.JENKINS_URL?.replaceAll('/+$', '')
+
+                    if (!jenkinsRoot || !cause.upstreamUrl || !cause.upstreamBuild) {
+                        error('Unable to construct upstream Jenkins API URL.')
+                    }
+
+                    def upstreamPath = cause.upstreamUrl.replaceAll('^/+', '')
+                    def upstreamApiUrl =
+                        "${jenkinsRoot}/${upstreamPath}${cause.upstreamBuild}/api/json?tree=number,result,actions[parameters[name,value]]"
+
+                    echo 'Fetching upstream build parameters...'
+
+                    // GET upstream build details
+                    def upstreamJson = sh(
+                        returnStdout: true,
+                        script: """
+                            curl --silent --show-error --fail \
+                            --connect-timeout 10 --max-time 30 \
+                            '${upstreamApiUrl}'
+                        """
+                    ).trim()
+
+                    // Parse the Jenkins JSON response
+                    def upstreamData =
+                        new groovy.json.JsonSlurperClassic().parseText(upstreamJson)
+
+                    // Extract parameters
+                    def upstreamParams = [:]
+
+                    upstreamData.actions?.each { action ->
+                        action.parameters?.each { parameter ->
+                            upstreamParams[parameter.name] = parameter.value
+                        }
+                    }
+
+                    def branch = upstreamParams['branch']?.toString()
+                    def region = upstreamParams['region']?.toString()
+
+                    branch = branch?.replaceFirst('^refs/heads/', '')
+                    region = region?.toUpperCase()
+
+                    def upstreamResult = upstreamData.result?.toString()
+
+                    if (!branch || !region || !upstreamResult) {
+                        error('Missing branch, region or upstream build result.')
+                    }
+
+                    // Promotion status comes from the CHILD build
+                    def promotionStatus =
+                        upstreamResult == 'SUCCESS' ? 'SUCCESS' : 'FAILURE'
+
+                    // SIT is fixed temporarily
+                    def payload = [
+                        branchName: branch,
+                        env       : 'SIT',
+                        status    : promotionStatus,
+                        region    : region
+                    ]
+
+                    echo "Branch: ${branch}"
+                    echo "Region: ${region}"
+                    echo "Environment: SIT"
+                    echo "Child build result: ${upstreamResult}"
+                    echo "Promotion status: ${promotionStatus}"
+
+                    // Generate JSON payload
+                    writeFile(
+                        file: 'promotion-result.json',
+                        text: groovy.json.JsonOutput.toJson(payload)
+                    )
+                }
+            }
+        }
+
+        stage('Send Promotion API Request') {
+            steps {
+                script {
+                    def response = sh(
+                        returnStdout: true,
+                        script: """
+                            curl --silent --show-error --fail \
+                            --connect-timeout 10 --max-time 60 \
+                            -X POST \
+                            -H 'Content-Type: application/json' \
+                            --data-binary @promotion-result.json \
+                            'https://peas-global-core-service.ikp1101rnp.cloud.hk.hsbc/promotion'
+                        """
+                    ).trim()
+
+                    echo 'Promotion API request completed successfully.'
+                    echo "API response: ${response}"
+                }
+            }
+        }
+    }
+}
