@@ -1,0 +1,39 @@
+import com.cloudbees.plugins.credentials.CredentialsProvider
+import com.cloudbees.plugins.credentials.common.StandardUsernamePasswordCredentials
+import jenkins.model.Jenkins
+
+def REGION = 'ap'                       // only value to change per region
+def repo   = 'https://alm-github.systems.uk.hsbc/GPS-PayMod/checker-approved-rules-scripts.git'
+def dir    = "/tmp/branch-list-${REGION}"
+
+def job  = Jenkins.instance.getItemByFullName('hsbc-823873-PAYMENTS-GPS-API/Enrichment_Service/Maker_Checker_DB_Pipelines/maker_checker_rule_propagation_AP_OAT_Test')
+def cred = CredentialsProvider.lookupCredentials(StandardUsernamePasswordCredentials, job, null, null).find { it.id == 'Github_Creds' }
+if (!cred) return ['ERROR: credential Github_Creds not found']
+def auth = "${cred.username}:${cred.password.plainText}".bytes.encodeBase64().toString()
+
+def run = { List args, Map env = [:] ->
+    def pb = new ProcessBuilder(args)
+    pb.environment().putAll(env)
+    def p = pb.start()
+    def o = p.inputStream.text
+    def e = p.errorStream.text
+    p.waitFor()
+    [out: o, err: e]
+}
+
+run(['git', 'init', '-q', '--bare', dir])
+def f = run(['bash', '-c',
+    'git -C "$DIR" -c "http.extraHeader=Authorization: Basic $AUTH" fetch -q --prune "$REPO" "+refs/heads/feature/*:refs/heads/feature/*"'],
+    [DIR: dir, AUTH: auth, REPO: repo])
+
+def all = run(['git', '-C', dir, 'for-each-ref', '--sort=-committerdate',
+               '--format=%(refname:short)', 'refs/heads/feature/']).out.readLines().findAll { it }
+if (!all) return ['ERROR: ' + f.err.take(200)]
+
+// keep only branches whose latest commit touches this region's folder and nothing else
+def list = all.findAll { b ->
+    def files = run(['git', '-C', dir, 'diff', '--name-only', "${b}~1", b]).out.readLines().findAll { it }
+    files && files.every { it.startsWith(REGION + '/') }
+}
+
+return list ?: ['No branches found for region ' + REGION.toUpperCase()]
