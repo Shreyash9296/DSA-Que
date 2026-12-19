@@ -1,14 +1,25 @@
+// ===== Per-region settings (only these lines change for another region) =====
+def REGION        = 'ap'
+def CONFIG_BRANCH = 'jenkins-config'
+def JOB_SELF = 'hsbc-823873-PAYMENTS-GPS-API/Enrichment_Service/Maker_Checker_DB_Pipelines/maker_checker_rule_propagation_AP_OAT_Test'
+def JOB_DOWN = 'hsbc-823873-PAYMENTS-GPS-API/Enrichment_Service/Maker_Checker_DB_Pipelines/maker_checker_rule_propagation_AP_OAT'
+// ===========================================================================
+
+def REPO_URL = 'https://alm-github.systems.uk.hsbc/GPS-PayMod/checker-approved-rules-scripts.git'
+def CRED_ID  = 'Github_Creds'
+
+def dropdownScript = '''
 import com.cloudbees.plugins.credentials.CredentialsProvider
 import com.cloudbees.plugins.credentials.common.StandardUsernamePasswordCredentials
 import jenkins.model.Jenkins
 
-def REGION = 'ap'                       // only value to change per region
-def repo   = 'https://alm-github.systems.uk.hsbc/GPS-PayMod/checker-approved-rules-scripts.git'
+def REGION = '__REGION__'
+def repo   = '__REPO__'
 def dir    = "/tmp/branch-list-${REGION}"
 
-def job  = Jenkins.instance.getItemByFullName('hsbc-823873-PAYMENTS-GPS-API/Enrichment_Service/Maker_Checker_DB_Pipelines/maker_checker_rule_propagation_AP_OAT_Test')
-def cred = CredentialsProvider.lookupCredentials(StandardUsernamePasswordCredentials, job, null, null).find { it.id == 'Github_Creds' }
-if (!cred) return ['ERROR: credential Github_Creds not found']
+def job  = Jenkins.instance.getItemByFullName('__JOB__')
+def cred = CredentialsProvider.lookupCredentials(StandardUsernamePasswordCredentials, job, null, null).find { it.id == '__CRED__' }
+if (!cred) return ['ERROR: credential __CRED__ not found']
 def auth = "${cred.username}:${cred.password.plainText}".bytes.encodeBase64().toString()
 
 def run = { List args, Map env = [:] ->
@@ -23,17 +34,80 @@ def run = { List args, Map env = [:] ->
 
 run(['git', 'init', '-q', '--bare', dir])
 def f = run(['bash', '-c',
-    'git -C "$DIR" -c "http.extraHeader=Authorization: Basic $AUTH" fetch -q --prune "$REPO" "+refs/heads/feature/*:refs/heads/feature/*"'],
+    'git -C "$DIR" -c "http.extraHeader=Authorization: Basic $AUTH" fetch -q --prune "$REPO" "+refs/heads/__CFG__:refs/heads/__CFG__" "+refs/heads/feature/*:refs/heads/feature/*"'],
     [DIR: dir, AUTH: auth, REPO: repo])
+
+def mapped = run(['git', '-C', dir, 'show', "refs/heads/__CFG__:branch-regions/${REGION}.txt".toString()])
+    .out.readLines().collect { it.trim() }.findAll { it && !it.startsWith('#') }
+if (!mapped) return ['ERROR: no mapping for ' + REGION + ' ' + f.err.take(150)]
 
 def all = run(['git', '-C', dir, 'for-each-ref', '--sort=-committerdate',
                '--format=%(refname:short)', 'refs/heads/feature/']).out.readLines().findAll { it }
-if (!all) return ['ERROR: ' + f.err.take(200)]
 
-// keep only branches whose latest commit touches this region's folder and nothing else
-def list = all.findAll { b ->
-    def files = run(['git', '-C', dir, 'diff', '--name-only', "${b}~1", b]).out.readLines().findAll { it }
-    files && files.every { it.startsWith(REGION + '/') }
+def list = all.findAll { mapped.contains(it) }
+return list ?: ['No branches mapped for ' + REGION.toUpperCase()]
+'''.replace('__REGION__', REGION).replace('__REPO__', REPO_URL)
+   .replace('__JOB__', JOB_SELF).replace('__CRED__', CRED_ID)
+   .replace('__CFG__', CONFIG_BRANCH)
+
+properties([
+  parameters([
+    [$class: 'CascadeChoiceParameter',
+     name: 'branch',
+     choiceType: 'PT_SINGLE_SELECT',
+     filterable: true,
+     filterLength: 1,
+     description: "Select a feature branch (${REGION.toUpperCase()} only, newest first)",
+     script: [$class: 'GroovyScript',
+       fallbackScript: [sandbox: false, script: 'return ["ERROR: script failed"]'],
+       script: [sandbox: false, script: dropdownScript]
+     ]
+    ]
+  ])
+])
+
+pipeline {
+    agent any
+
+    stages {
+        stage('Validate region') {
+            steps {
+                script {
+                    if (!params.branch || params.branch.startsWith('ERROR') || params.branch.startsWith('No branches')) {
+                        error("Invalid branch selection: ${params.branch}")
+                    }
+                    dir('region-map') {
+                        checkout([$class: 'GitSCM',
+                            branches: [[name: "*/${CONFIG_BRANCH}"]],
+                            userRemoteConfigs: [[url: REPO_URL, credentialsId: CRED_ID]]
+                        ])
+                        def mapped = readFile("branch-regions/${REGION}.txt").readLines()
+                            .collect { it.trim() }.findAll { it && !it.startsWith('#') }
+                        if (!mapped.contains(params.branch)) {
+                            error("Branch '${params.branch}' is not registered for ${REGION.toUpperCase()}.")
+                        }
+                    }
+                    echo "Branch '${params.branch}' validated for ${REGION.toUpperCase()}"
+                }
+            }
+        }
+
+        stage('Trigger AP-OAT') {
+            steps {
+                script {
+                    def downstream = build(
+                        job: JOB_DOWN,
+                        wait: true,
+                        propagate: false,
+                        parameters: [[$class: 'StringParameterValue', name: 'branch', value: params.branch]]
+                    )
+                    echo "AP-OAT build number: ${downstream.number}"
+                    echo "AP-OAT result: ${downstream.result}"
+                    if (downstream.result != 'SUCCESS') {
+                        error("AP-OAT finished with ${downstream.result}")
+                    }
+                }
+            }
+        }
+    }
 }
-
-return list ?: ['No branches found for region ' + REGION.toUpperCase()]
